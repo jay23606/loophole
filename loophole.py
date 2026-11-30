@@ -1052,6 +1052,72 @@ def _strip_line_comment(line, markers):
     return line
 
 
+_RB_HEREDOC_START = re.compile(
+    r"(?<![\w)\]])<<([~-]?)(['\"`]?)([A-Za-z_]\w*)\2")
+
+
+_RB_INTERP = re.compile(r"#\{([^{}]*)\}")
+_RB_ASSIGN_TARGET = re.compile(r"^\s*(@{0,2}[A-Za-z_]\w*)\s*=(?![=~>])")
+
+
+def _rb_heredoc_owners(lines):
+    """Map each heredoc body/terminator line index to its opener.
+
+    Returns {line_index: (opener_index, interpolating)}. A heredoc
+    (`<<~TXT`, `<<-'SQL'`, `<<"X"`, bare `<<X`) opened on a line has its
+    body on the following lines, up to the terminator. Several heredocs on
+    one line are read in order. A bare `<<X` must use an uppercase name, so
+    `a <<b` (shift) is not taken for a heredoc. Only a `'`-quoted heredoc
+    is non-interpolating.
+    """
+    owner = {}
+    pending = []  # (terminator, indented, opener, interpolating)
+    for i, line in enumerate(lines):
+        if pending:
+            term, indented, opener, interp = pending[0]
+            owner[i] = (opener, interp)
+            text = line.strip() if indented else line.rstrip("\r\n")
+            if text == term:
+                pending.pop(0)
+            continue
+        for m in _RB_HEREDOC_START.finditer(_rb_code_line(line)):
+            flag, quote, name = m.group(1), m.group(2), m.group(3)
+            if not flag and not name.isupper():
+                continue
+            pending.append((name, bool(flag), i, quote != "'"))
+    return owner
+
+
+def _rb_taint_view(lines):
+    """Ruby lines as the taint replays read them.
+
+    Heredoc body and terminator lines are blanked: their text is string
+    content, so a `name = ...` written inside a body taints nothing. Each
+    `#{expr}` in an interpolating body is still a data flow into the
+    string, so it is attached to the opener as `target = expr` when the
+    opener assigns a name (`sql = <<~SQL`). The heredoc value then carries
+    the taint of what it interpolates.
+    """
+    owner = _rb_heredoc_owners(lines)
+    view = [""] * len(lines)
+    extra = {}  # opener index -> interpolated expressions
+    for i, line in enumerate(lines):
+        if i not in owner:
+            view[i] = line
+            continue
+        opener, interp = owner[i]
+        if interp:
+            extra.setdefault(opener, []).extend(
+                _RB_INTERP.findall(line))
+    for opener, exprs in extra.items():
+        code = _code_line(lines[opener], "rb")
+        m = _RB_ASSIGN_TARGET.match(code)
+        if m:
+            synth = "; ".join(f"{m.group(1)} = {e.strip()}" for e in exprs)
+            view[opener] = f"{code}; {synth}"
+    return view
+
+
 def _code_line(line, lang):
     """Line with comments stripped (Go //, Ruby # outside strings).
 
@@ -1181,6 +1247,8 @@ def find_tainted_vars(lines, lang, returners=None, seeds=None):
     tainted = dict(seeds or {})
     if lang not in ASSIGN_PATTERNS:
         return tainted  # e.g. Dockerfile: no taint model, rules are textual
+    if lang == "rb":
+        lines = _rb_taint_view(lines)
     for line in lines:
         code = _code_line(line, lang)
         stmts = _rb_statements(code) if lang == "rb" else [code]
@@ -1700,6 +1768,10 @@ class Ctx:
         self.scoped = scoped
         self.tainted = find_tainted_vars(lines, lang, returners)
         self.formatted = find_formatted_vars(lines, lang)
+        # Lines as the Ruby taint replays read them (heredoc bodies blanked).
+        self._rb_view = _rb_taint_view(lines) if lang == "rb" else lines
+        # Heredoc body/terminator lines (0-based index -> opener); sinks skip them.
+        self._rb_owner = _rb_heredoc_owners(lines) if lang == "rb" else {}
         self._asof_line = 0      # lines replayed into _asof_state so far
         self._asof_state = {}
         self._asof_origin = {}
@@ -1731,7 +1803,7 @@ class Ctx:
         state = self._fmt_asof_state
         while self._fmt_asof_line < lineno \
                 and self._fmt_asof_line < len(self.lines):
-            code = _code_line(self.lines[self._fmt_asof_line], "rb")
+            code = _code_line(self._rb_view[self._fmt_asof_line], "rb")
             for stmt in _rb_statements(code):
                 m = re.search(
                     r"([A-Za-z_]\w*)\s*(\|\|=|&&=|=)\s*(.+)", stmt)
@@ -1842,7 +1914,7 @@ class Ctx:
             j = self._asof_line
             self._scope_seeds(j)
             _taint_step(self._asof_state, self._asof_origin,
-                        self.lines[j], self.lang, returners=self.returners)
+                        self._rb_view[j], self.lang, returners=self.returners)
             self._asof_line += 1
         idx = lineno - 1
         self._scope_seeds(idx)
@@ -1858,9 +1930,9 @@ class Ctx:
             tail = self._loop_tail_cache.get(j)
             if tail is None:
                 tail, tail_origin = {}, {}
-                for line in self.lines[j + 1:_loop_end(self.lines, j) + 1]:
-                    _taint_step(tail, tail_origin, line, self.lang,
-                                returners=self.returners)
+                for k in range(j + 1, _loop_end(self.lines, j) + 1):
+                    _taint_step(tail, tail_origin, self._rb_view[k],
+                                self.lang, returners=self.returners)
                 self._loop_tail_cache[j] = tail
             result.update(tail)
         return result
@@ -2198,6 +2270,8 @@ def _rb_call_args(ctx, start_line, func_pat, code_lines=None):
     The current line is checked for a call start first, so lines with
     no sink do not pay for joining the rest of the file.
     """
+    if ctx.lang == "rb" and (start_line - 1) in ctx._rb_owner:
+        return  # a heredoc body or terminator is string text, not a call
     if code_lines is None:
         # Stripping every line is the expensive part, and callers ask
         # once per line — rebuild the file only on the first call and

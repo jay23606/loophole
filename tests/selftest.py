@@ -5092,6 +5092,53 @@ class TestMcpServer(unittest.TestCase):
         self.assertIn("CMD002", text)
 
 
+class TestRubyHeredoc(unittest.TestCase):
+    """Issue #201: heredoc bodies are string text, not code. A line inside
+    a heredoc that looks like a source assignment must not taint a name,
+    so a sink using that name must stay silent. Code around it is still
+    scanned."""
+
+    def _sqli_hits(self, body):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = os.path.join(tmp, "heredoc.rb")
+            with open(target, "w") as fh:
+                fh.write(body)
+            _, findings = scan(target)
+        return [f for f in findings if f["rule_id"] == "SQLI005"]
+
+    def test_heredoc_body_does_not_taint_code(self):
+        silent = [
+            "doc = <<~TXT\n  q = params[:query]\nTXT\nUser.where(q)\n",
+            "doc = <<-'SQL'\n  q = params[:query]\n  SQL\nUser.where(q)\n",
+            "doc = foo(<<~\"TXT\", 1)\n  q = params[:query]\nTXT\n"
+            "User.where(q)\n",
+            # a sink call written as heredoc text is not code
+            "doc = <<~TXT\n  User.where(params[:query])\nTXT\n",
+            # single-quoted heredoc: no interpolation, so #{} is text
+            "sql = <<~'SQL'\n  #{params[:query]}\nSQL\nUser.where(sql)\n",
+        ]
+        for body in silent:
+            with self.subTest(body=body):
+                hits = self._sqli_hits(body)
+                self.assertEqual(hits, [],
+                                 f"heredoc body tainted a sink: {hits}")
+
+        # Real assignment, and code after the heredoc, must still fire.
+        loud = [
+            "q = params[:query]\nUser.where(q)\n",
+            "doc = <<~TXT\n  hello\nTXT\nq = params[:query]\nUser.where(q)\n",
+            # `#{}` in an interpolating heredoc flows into the assigned value
+            "q = params[:query]\nsql = <<~SQL\n  SELECT * FROM t WHERE x = '#{q}'\n"
+            "SQL\nUser.where(sql)\n",
+            # `<<b` is a shift, not a heredoc, so the next line is code
+            "n = 1 <<b\nq = params[:query]\nUser.where(q)\n",
+        ]
+        for body in loud:
+            with self.subTest(body=body):
+                self.assertTrue(self._sqli_hits(body),
+                                f"real taint flow not reported: {body!r}")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
 
